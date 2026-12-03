@@ -6,14 +6,18 @@ Subcommands:
   anchors  Parse a PR diff and write the new-file lines and hunk ranges that
            GitHub accepts for inline review comments.
 
+  triage   Classify the changed paths and the diff size, then propose a review
+           depth and a lane plan. The model confirms or raises the level; the
+           script never spawns a lane.
+
   post     Validate synthesized findings, derive the review event from the
            three severities, and post. A PR authored by the current user gets
            an issue comment only. A draft or own PR never gets
            approve/request-changes.
 
-The command uses gh for PR metadata, diff, files, spec, and language
-selection. This script owns only diff line math and the atomic GitHub review
-call. Stdlib only.
+The command uses gh for PR metadata, diff, files, and spec. This script owns
+diff line math, the triage heuristic, and the atomic GitHub review call.
+Stdlib only.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 MARKER = "<!-- rs-code-review:{sha} -->"
@@ -39,6 +43,300 @@ PREAMBLE_RE = re.compile(
     re.MULTILINE,
 )
 VERDICT_RE = re.compile(r"^[ \t]*(?:\*\*)?Verdict:", re.MULTILINE)
+
+# Triage. The level answers one question: how much review does this diff need
+# before a merge? Path kind and diff size decide it, and the model may raise
+# the level but not lower it.
+TRIAGE_LEVELS = ("light", "standard", "deep")
+BASE_LANES = [
+    "code-review",
+    "requesting-code-review",
+    "code-review-and-quality",
+    "code-review-excellence",
+    "security-review",
+]
+SIGNAL_ORDER = [
+    "source",
+    "tests",
+    "ui",
+    "security",
+    "data",
+    "contract",
+    "infra",
+    "ci",
+    "dependency",
+    "config",
+    "docs",
+    "i18n",
+    "other",
+    "large",
+]
+LARGE_LINES = 800
+LARGE_FILES = 30
+SPLIT_LINES = 3000
+SPLIT_FILES = 300
+
+DOC_EXTS = {".md", ".mdx", ".rst", ".adoc", ".txt"}
+DOC_DIRS = {"docs", "doc", "documentation"}
+I18N_EXTS = {".po", ".pot", ".mo", ".arb", ".xliff", ".xlf", ".strings"}
+I18N_DIRS = {"locales", "locale", "i18n", "l10n", "translations"}
+CONFIG_EXTS = {
+    ".yml",
+    ".yaml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".config",
+    ".json",
+    ".json5",
+    ".xml",
+    ".properties",
+    ".editorconfig",
+    ".lock",
+}
+SOURCE_EXTS = {
+    ".go",
+    ".php",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".vue",
+    ".svelte",
+    ".astro",
+    ".py",
+    ".rb",
+    ".java",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".groovy",
+    ".cs",
+    ".fs",
+    ".rs",
+    ".swift",
+    ".m",
+    ".mm",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".hpp",
+    ".hh",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".fish",
+    ".ps1",
+    ".lua",
+    ".pl",
+    ".pm",
+    ".ex",
+    ".exs",
+    ".erl",
+    ".hrl",
+    ".dart",
+    ".r",
+    ".jl",
+    ".clj",
+    ".cljs",
+    ".cljc",
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".sass",
+    ".less",
+    ".sol",
+    ".ipynb",
+}
+UI_EXTS = {".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm", ".css",
+           ".scss", ".sass", ".less"}
+CONTRACT_EXTS = {".proto", ".graphql", ".gql", ".avsc", ".thrift", ".raml"}
+CONTRACT_NAMES = {
+    "openapi.json",
+    "openapi.yaml",
+    "openapi.yml",
+    "swagger.json",
+    "swagger.yaml",
+    "swagger.yml",
+}
+# Build logic is executable: a Makefile change can change what ships even
+# though every changed line is a recipe.
+SOURCE_NAMES = {
+    "makefile",
+    "gnumakefile",
+    "justfile",
+    "rakefile",
+    "cmakelists.txt",
+    "meson.build",
+    "build.ninja",
+    "build",
+    "build.bazel",
+    "workspace",
+    "workspace.bazel",
+    "taskfile",
+    "taskfile.yaml",
+    "taskfile.yml",
+}
+SOURCE_SUFFIXES = (".bzl", ".cmake")
+DEPENDENCY_NAMES = {
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "deno.json",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    "pyproject.toml",
+    "poetry.lock",
+    "pdm.lock",
+    "uv.lock",
+    "pipfile",
+    "pipfile.lock",
+    "composer.json",
+    "composer.lock",
+    "gemfile",
+    "gemfile.lock",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.properties",
+    "gradle.lockfile",
+    "cargo.toml",
+    "cargo.lock",
+    "package.swift",
+    "package.resolved",
+    "pubspec.yaml",
+    "pubspec.lock",
+    "mix.exs",
+    "mix.lock",
+    "vcpkg.json",
+    "conanfile.txt",
+    "conanfile.py",
+    "build.sbt",
+}
+DEPENDENCY_SUFFIXES = (".csproj", ".fsproj", ".sln", ".gemspec", ".podspec")
+CI_PREFIXES = (".github/workflows/", ".github/actions/", ".gitlab/", ".circleci/",
+               ".buildkite/")
+CI_NAMES = {
+    ".gitlab-ci.yml",
+    "jenkinsfile",
+    "azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    ".drone.yml",
+    "cloudbuild.yaml",
+    "codemagic.yaml",
+}
+INFRA_NAME_RE = re.compile(
+    r"^(?:Dockerfile|Containerfile)(?:\..+)?$"
+    r"|^docker-compose.*\.ya?ml$"
+    r"|^compose.*\.ya?ml$"
+    r"|^nginx.*\.conf$"
+    r"|^(?:Caddyfile|Procfile|Chart\.yaml|kustomization\.ya?ml|fly\.toml"
+    r"|serverless\.ya?ml|skaffold\.ya?ml|vercel\.json|netlify\.toml"
+    r"|cloudbuild\.yaml)$"
+    r"|^\.env(?:\..+)?$"
+    r"|\.(?:pem|key|crt|p12|pfx|jks|tfvars|tf|hcl)$"
+)
+INFRA_DIRS = {
+    "k8s",
+    "kubernetes",
+    "helm",
+    "charts",
+    "manifests",
+    "deploy",
+    "deployment",
+    "infra",
+    "terraform",
+    "ansible",
+}
+DATA_DIRS = {"migrations", "migration", "alembic"}
+TEST_DIR_RE = re.compile(
+    r"(^|/)(tests?|__tests__|spec|specs|e2e|cypress|playwright|testdata"
+    r"|fixtures?|__mocks__)(/|$)"
+)
+TEST_FILE_RE = re.compile(
+    r"(_test\.go|\.(?:test|spec)\.[cm]?[jt]sx?"
+    r"|^test_.*\.py$|_test\.py$|_spec\.rb$"
+    r"|(?:Test|Tests)\.(?:java|kt|cs|swift))$"
+)
+SECURITY_TOKENS = {
+    "acl",
+    "admin",
+    "auth",
+    "authentication",
+    "authn",
+    "authorization",
+    "authorize",
+    "authz",
+    "billing",
+    "cert",
+    "certificate",
+    "cipher",
+    "cors",
+    "credential",
+    "crypto",
+    "csrf",
+    "decrypt",
+    "deserialize",
+    "encrypt",
+    "eval",
+    "hash",
+    "hmac",
+    "iam",
+    "invoice",
+    "jwt",
+    "kms",
+    "login",
+    "logout",
+    "mysql",
+    "oauth",
+    "oidc",
+    "password",
+    "passwd",
+    "payment",
+    "permission",
+    "postgres",
+    "postgresql",
+    "privilege",
+    "quota",
+    "rbac",
+    "role",
+    "salt",
+    "saml",
+    "sanitize",
+    "secret",
+    "session",
+    "signature",
+    "signin",
+    "signup",
+    "sql",
+    "sqlite",
+    "ssl",
+    "sso",
+    "ssrf",
+    "tenant",
+    "tls",
+    "token",
+    "upload",
+    "webhook",
+    "xss",
+}
+TOKEN_RE = re.compile(r"[^A-Za-z0-9]+")
+CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
 class ReviewError(RuntimeError):
@@ -88,6 +386,295 @@ def flatten_pages(data: Any) -> List[Dict[str, Any]]:
     if data and all(isinstance(page, list) for page in data):
         return [item for page in data for item in page]
     return [item for item in data if isinstance(item, dict)]
+
+
+def _suffix(path: str) -> str:
+    return PurePosixPath(path).suffix.lower()
+
+
+def _basename(path: str) -> str:
+    return PurePosixPath(path).name.lower()
+
+
+def _directories(path: str) -> Set[str]:
+    return {part.lower() for part in PurePosixPath(path).parts[:-1]}
+
+
+def _is_dependency(name: str) -> bool:
+    return (
+        name in DEPENDENCY_NAMES
+        or name.endswith(DEPENDENCY_SUFFIXES)
+        or (name.startswith("requirements") and name.endswith(".txt"))
+        or (name.startswith("constraints") and name.endswith(".txt"))
+    )
+
+
+def classify_path(path: str) -> str:
+    """Name the surface a changed path belongs to.
+
+    Order matters: a workflow YAML is CI before config, a compose file is
+    infra before config, and anything under docs stays documentation even when
+    its filename mentions a security term.
+    """
+    name = _basename(path)
+    suffix = _suffix(path)
+    dirs = _directories(path)
+
+    if suffix in DOC_EXTS or dirs & DOC_DIRS:
+        return "docs"
+    if suffix in I18N_EXTS or dirs & I18N_DIRS:
+        return "i18n"
+    if TEST_DIR_RE.search(path) or TEST_FILE_RE.search(name):
+        return "tests"
+    if dirs & INFRA_DIRS or INFRA_NAME_RE.search(name):
+        return "infra"
+    if suffix == ".sql" or dirs & DATA_DIRS:
+        return "data"
+    if suffix in CONTRACT_EXTS or name in CONTRACT_NAMES:
+        return "contract"
+    if _is_dependency(name):
+        return "dependency"
+    if path.startswith(CI_PREFIXES) or name in CI_NAMES:
+        return "ci"
+    if name in SOURCE_NAMES or suffix in SOURCE_SUFFIXES:
+        return "source"
+    if suffix in CONFIG_EXTS:
+        return "config"
+    if suffix in SOURCE_EXTS:
+        return "source"
+    return "other"
+
+
+def path_tokens(path: str) -> Set[str]:
+    """Split a path into lower-case tokens, including camel-case words."""
+    stem = str(PurePosixPath(path).with_suffix(""))
+    spaced = CAMEL_RE.sub("-", stem)
+    tokens = {token.lower() for token in TOKEN_RE.split(spaced) if token}
+    expanded: Set[str] = set()
+    for token in tokens:
+        expanded.add(token)
+        if len(token) > 3 and token.endswith("s"):
+            expanded.add(token[:-1])
+    return expanded
+
+
+def security_paths(paths: Iterable[str]) -> List[str]:
+    """Return paths that name a security-sensitive surface.
+
+    Documentation and translation paths never count: `docs/auth.md` describes
+    auth, it does not implement it.
+    """
+    hits = []
+    for path in paths:
+        if classify_path(path) in {"docs", "i18n", "other"}:
+            continue
+        if path_tokens(path) & SECURITY_TOKENS:
+            hits.append(path)
+    return hits
+
+
+def is_large(sizes: Dict[str, int]) -> bool:
+    return sizes["changes"] >= LARGE_LINES or sizes["changed_files"] >= LARGE_FILES
+
+
+def triage_level(signals: Set[str], sizes: Dict[str, int]) -> str:
+    """Pick the depth floor from the signals, then raise it for a large diff."""
+    if signals & {"security", "data", "contract", "infra"}:
+        level = "deep"
+    elif signals & {"source", "tests", "ci", "dependency"}:
+        level = "standard"
+    else:
+        level = "light"
+    if is_large(sizes):
+        level = "deep"
+    return level
+
+
+def triage_lanes(
+    level: str, signals: Set[str]
+) -> Tuple[List[str], List[Dict[str, str]]]:
+    selected = ["code-review"]
+    if level in {"standard", "deep"}:
+        selected.append("requesting-code-review")
+    if level == "deep":
+        selected.extend(
+            ["code-review-and-quality", "code-review-excellence", "security-review"]
+        )
+    elif signals & {"security", "ci", "dependency"}:
+        # A CI workflow or a dependency bump carries supply-chain risk even
+        # when no source path looks sensitive.
+        selected.append("security-review")
+    selected = [name for name in BASE_LANES if name in selected]
+
+    skipped_reasons = {
+        "requesting-code-review": "no behavior change in the diff",
+        "code-review-and-quality": f"{level} level; deep review only",
+        "code-review-excellence": f"{level} level; deep review only",
+        "security-review": "no security, CI, or dependency surface",
+    }
+    skipped = [
+        {"name": name, "reason": skipped_reasons[name]}
+        for name in BASE_LANES
+        if name not in selected
+    ]
+    return selected, skipped
+
+
+def triage_language_lanes(
+    paths: Iterable[str], signals: Set[str], level: str
+) -> List[str]:
+    if level == "light":
+        return []
+    suffixes = [_suffix(path) for path in paths]
+    lanes: List[str] = []
+    if ".go" in suffixes:
+        lanes.append("golang-code-style")
+        if "security" in signals:
+            lanes.append("golang-security")
+    if ".php" in suffixes:
+        lanes.append("php-pro")
+    return lanes
+
+
+def triage_reasons(
+    kinds: Dict[str, List[str]],
+    derived: Dict[str, List[str]],
+    sizes: Dict[str, int],
+    level: str,
+) -> List[str]:
+    counts = []
+    for kind in (
+        "source",
+        "tests",
+        "data",
+        "contract",
+        "infra",
+        "ci",
+        "dependency",
+        "config",
+        "docs",
+        "i18n",
+        "other",
+    ):
+        total = len(kinds.get(kind) or [])
+        if total:
+            counts.append(f"{total} {kind}")
+    total_files = len(kinds.get("_all") or [])
+    if total_files:
+        noun = "file" if total_files == 1 else "files"
+        reasons = [f"{total_files} reviewable {noun}: " + ", ".join(counts)]
+    else:
+        reasons = ["no reviewable files after the generated and vendored filter"]
+
+    for kind, label in (
+        ("security", "security-sensitive path"),
+        ("ui", "UI file"),
+        ("data", "data migration"),
+        ("contract", "public contract"),
+        ("infra", "infra or runtime config"),
+        ("ci", "CI workflow"),
+        ("dependency", "dependency manifest"),
+    ):
+        paths = derived.get(kind) or kinds.get(kind) or []
+        if paths:
+            reasons.append(f"{label}: " + ", ".join(paths[:3]))
+
+    if level == "light":
+        reasons.append("no behavior change; docs, translations, or config only")
+    if "tests" in kinds and "source" not in kinds:
+        reasons.append("tests only; no production path changed")
+    if is_large(sizes):
+        reasons.append(
+            f"large diff: {sizes['changes']} lines across "
+            f"{sizes['changed_files']} files"
+        )
+    return reasons
+
+
+def build_triage(
+    reviewable: List[str],
+    files_by_path: Dict[str, Dict[str, Any]],
+    level_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the triage record for one PR.
+
+    `reviewable` is the authoritative path list after the generated and
+    vendored filter. Sizes come from the GitHub files payload, so a removed
+    file still contributes its deletions.
+    """
+    if level_override is not None and level_override not in TRIAGE_LEVELS:
+        raise ReviewError(
+            f"level must be one of {', '.join(TRIAGE_LEVELS)}: {level_override!r}"
+        )
+
+    kinds: Dict[str, List[str]] = {"_all": list(reviewable)}
+    for path in reviewable:
+        kinds.setdefault(classify_path(path), []).append(path)
+
+    # Security and UI are derived signals: a path keeps its own kind and can
+    # also carry either signal.
+    derived: Dict[str, List[str]] = {}
+    security = security_paths(reviewable)
+    if security:
+        derived["security"] = security
+    ui = [path for path in reviewable if _suffix(path) in UI_EXTS]
+    if ui:
+        derived["ui"] = ui
+
+    additions = 0
+    deletions = 0
+    for path in reviewable:
+        entry = files_by_path.get(path) or {}
+        additions += int(entry.get("additions") or 0)
+        deletions += int(entry.get("deletions") or 0)
+    sizes = {
+        "changed_files": len(reviewable),
+        "additions": additions,
+        "deletions": deletions,
+        "changes": additions + deletions,
+    }
+
+    signals = {kind for kind in SIGNAL_ORDER if kinds.get(kind) or derived.get(kind)}
+    if is_large(sizes):
+        signals.add("large")
+
+    computed_level = triage_level(signals, sizes)
+    level = level_override or computed_level
+    base_lanes, skipped = triage_lanes(level, signals)
+    language_lanes = triage_language_lanes(reviewable, signals, level)
+
+    evidence = {
+        signal: (kinds.get(signal) or derived.get(signal) or [])[:10]
+        for signal in SIGNAL_ORDER
+        if signal != "large" and (kinds.get(signal) or derived.get(signal))
+    }
+    counts = {
+        signal: len(kinds.get(signal) or derived.get(signal) or [])
+        for signal in SIGNAL_ORDER
+        if signal != "large" and (kinds.get(signal) or derived.get(signal))
+    }
+
+    warnings = []
+    if sizes["changed_files"] > SPLIT_FILES or sizes["changes"] > SPLIT_LINES:
+        warnings.append(
+            "diff is large enough to suggest splitting the PR before review"
+        )
+
+    return {
+        "level": level,
+        "computed_level": computed_level,
+        "forced": level != computed_level,
+        "signals": [signal for signal in SIGNAL_ORDER if signal in signals],
+        "counts": counts,
+        "evidence": evidence,
+        "reasons": triage_reasons(kinds, derived, sizes, level),
+        "sizes": sizes,
+        "base_lanes": base_lanes,
+        "skipped": skipped,
+        "language_lanes": language_lanes,
+        "warnings": warnings,
+    }
+
 
 
 def parse_anchors(patch: str) -> Dict[str, Dict[str, Any]]:
@@ -513,6 +1100,56 @@ def cmd_anchors(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_triage(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    files_path = run_dir / "files.json"
+    reviewable_path = run_dir / "reviewable.txt"
+    if not files_path.exists():
+        raise ReviewError(f"files payload not found: {files_path}")
+    if not reviewable_path.exists():
+        raise ReviewError(
+            f"reviewable path list not found: {reviewable_path}. "
+            "Run Phase 1 first."
+        )
+
+    try:
+        files = json.loads(files_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ReviewError(
+            f"files payload is not valid JSON: {files_path}: {exc}"
+        ) from exc
+    if not isinstance(files, list):
+        raise ReviewError(f"files payload must be a list: {files_path}")
+
+    files_by_path = {
+        str(item.get("filename")): item
+        for item in files
+        if isinstance(item, dict) and item.get("filename")
+    }
+    reviewable = [
+        line.strip()
+        for line in reviewable_path.read_text().splitlines()
+        if line.strip()
+    ]
+
+    result = build_triage(reviewable, files_by_path, args.level)
+    out_path = run_dir / "triage.json"
+    out_path.write_text(json.dumps(result, indent=2))
+
+    summary = {
+        "level": result["level"],
+        "computed_level": result["computed_level"],
+        "forced": result["forced"],
+        "signals": result["signals"],
+        "base_lanes": result["base_lanes"],
+        "language_lanes": result["language_lanes"],
+        "skipped": result["skipped"],
+        "out": str(out_path),
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def cmd_post(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).expanduser().resolve()
     cwd = repo_root(Path.cwd())
@@ -826,6 +1463,11 @@ def build_parser() -> argparse.ArgumentParser:
     anchors.add_argument("--diff", required=True)
     anchors.add_argument("--out", required=True)
     anchors.set_defaults(func=cmd_anchors)
+
+    triage = subparsers.add_parser("triage")
+    triage.add_argument("--run-dir", required=True)
+    triage.add_argument("--level", choices=TRIAGE_LEVELS)
+    triage.set_defaults(func=cmd_triage)
 
     post = subparsers.add_parser("post")
     post.add_argument("--run-dir", required=True)

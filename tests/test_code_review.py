@@ -418,5 +418,152 @@ class HelperTests(unittest.TestCase):
             )
 
 
+class TriageTests(unittest.TestCase):
+    @staticmethod
+    def triage(paths, changes=10, level=None):
+        files = {
+            path: {"filename": path, "additions": changes, "deletions": 0}
+            for path in paths
+        }
+        return code_review.build_triage(paths, files, level)
+
+    def test_docs_and_translations_are_light(self) -> None:
+        result = self.triage(
+            ["docs/readme.md", "web/locales/en.json", "web/locales/pt-BR.json"]
+        )
+
+        self.assertEqual(result["level"], "light")
+        self.assertEqual(result["base_lanes"], ["code-review"])
+        self.assertEqual(
+            [item["name"] for item in result["skipped"]],
+            [
+                "requesting-code-review",
+                "code-review-and-quality",
+                "code-review-excellence",
+                "security-review",
+            ],
+        )
+        self.assertEqual(result["language_lanes"], [])
+
+    def test_config_only_is_light(self) -> None:
+        result = self.triage(["tsconfig.json", ".eslintrc.json"])
+
+        self.assertEqual(result["level"], "light")
+        self.assertEqual(result["base_lanes"], ["code-review"])
+
+    def test_source_change_is_standard(self) -> None:
+        result = self.triage(
+            ["internal/pricing/price.go", "internal/pricing/price_test.go"]
+        )
+
+        self.assertEqual(result["level"], "standard")
+        self.assertEqual(
+            result["base_lanes"], ["code-review", "requesting-code-review"]
+        )
+        self.assertEqual(result["language_lanes"], ["golang-code-style"])
+
+    def test_security_path_escalates_to_deep(self) -> None:
+        result = self.triage(["internal/auth/token.go"])
+
+        self.assertEqual(result["level"], "deep")
+        self.assertEqual(result["base_lanes"], code_review.BASE_LANES)
+        self.assertEqual(
+            result["language_lanes"], ["golang-code-style", "golang-security"]
+        )
+        self.assertIn("internal/auth/token.go", result["evidence"]["security"])
+
+    def test_docs_path_named_auth_stays_light(self) -> None:
+        result = self.triage(["docs/authentication.md"])
+
+        self.assertEqual(result["level"], "light")
+        self.assertNotIn("security", result["signals"])
+
+    def test_ci_change_adds_security_lane_without_deep(self) -> None:
+        result = self.triage([".github/workflows/ci.yml"])
+
+        self.assertEqual(result["level"], "standard")
+        self.assertIn("security-review", result["base_lanes"])
+        self.assertIn("CI workflow", " ".join(result["reasons"]))
+
+    def test_dependency_change_adds_security_lane(self) -> None:
+        result = self.triage(["package.json", "package-lock.json"])
+
+        self.assertEqual(result["level"], "standard")
+        self.assertIn("security-review", result["base_lanes"])
+
+    def test_tests_only_is_standard_with_a_reason(self) -> None:
+        result = self.triage(["tests/test_pricing.py"])
+
+        self.assertEqual(result["level"], "standard")
+        self.assertIn("tests only", " ".join(result["reasons"]))
+
+    def test_large_diff_escalates_to_deep(self) -> None:
+        result = self.triage(["internal/pricing/price.go"], changes=900)
+
+        self.assertEqual(result["level"], "deep")
+        self.assertIn("large", result["signals"])
+
+    def test_php_change_gets_php_lane(self) -> None:
+        result = self.triage(["app/Http/Controllers/OrderController.php"])
+
+        self.assertEqual(result["language_lanes"], ["php-pro"])
+
+    def test_build_logic_counts_as_source(self) -> None:
+        result = self.triage(["Makefile", "BUILD.bazel"])
+
+        self.assertEqual(result["level"], "standard")
+        self.assertEqual(result["signals"], ["source"])
+
+    def test_lang_package_is_source_not_translation(self) -> None:
+        result = self.triage(["internal/lang/types.go"])
+
+        self.assertEqual(result["level"], "standard")
+        self.assertEqual(result["base_lanes"][1], "requesting-code-review")
+
+    def test_level_override_is_recorded(self) -> None:
+        result = self.triage(["internal/pricing/price.go"], level="light")
+
+        self.assertEqual(result["level"], "light")
+        self.assertEqual(result["computed_level"], "standard")
+        self.assertTrue(result["forced"])
+        self.assertEqual(result["language_lanes"], [])
+
+    def test_unknown_level_is_rejected(self) -> None:
+        with self.assertRaises(code_review.ReviewError):
+            self.triage(["a.go"], level="quick")
+
+    def test_cmd_triage_writes_the_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            (run_dir / "files.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "filename": "internal/auth/token.go",
+                            "additions": 12,
+                            "deletions": 4,
+                        }
+                    ]
+                )
+            )
+            (run_dir / "reviewable.txt").write_text("internal/auth/token.go\n")
+            args = argparse.Namespace(run_dir=str(run_dir), level=None)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = code_review.cmd_triage(args)
+
+            self.assertEqual(code, 0)
+            triage = json.loads((run_dir / "triage.json").read_text())
+            self.assertEqual(triage["level"], "deep")
+            self.assertEqual(triage["sizes"]["changes"], 16)
+            self.assertIn("security", triage["signals"])
+
+    def test_cmd_triage_requires_the_prepare_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(run_dir=tmp, level=None)
+            with self.assertRaises(code_review.ReviewError):
+                code_review.cmd_triage(args)
+
+
 if __name__ == "__main__":
     unittest.main()

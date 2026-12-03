@@ -11,7 +11,7 @@ without guessing its name.
 | Item | Kind | What it does |
 |---|---|---|
 | `rs-text` | skill | Rewrites a block of English text and returns only the polished text. |
-| `rs-code-review` | skill | Reviews a GitHub PR with parallel lanes and posts one synthesized review. |
+| `rs-code-review` | skill | Triages a GitHub PR by depth, runs only the lanes it needs, and posts one synthesized review. |
 | `rs-task` | skill | Runs a task from context to a verified PR with evidence files and independent QA. |
 | `rs-check-ticket-done` | skill | Read-only verification of a ticket, issue, PR, and running app. |
 | `rs-git-resolve` | command | Merges the PR base branch and resolves conflicts. |
