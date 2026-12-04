@@ -27,16 +27,11 @@ Accept any of:
 - `--quiet`: suppress progress output.
 
 Resolve the helper directory in this order: `$RS_SCRIPTS` when set, otherwise
-`$HOME/.rs-skills/scripts`. Then run:
+`$HOME/.rs-skills/scripts`:
 
 ```bash
-python3 "$RS/WORK_LOG"
-```
-
-where `RS` is the helper directory, run:
-
-```bash
-python3 "$RS/work_log/cli.py"
+RS="${RS_SCRIPTS:-$HOME/.rs-skills/scripts}"
+python3 "$RS/work_log/cli.py" "$@"
 ```
 
 The package also supports `PYTHONPATH="$RS" python3 -m work_log`.
