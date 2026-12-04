@@ -14,6 +14,7 @@ without guessing its name.
 | `rs-code-review` | skill | Triages a GitHub PR by depth, runs only the lanes it needs, and posts one synthesized review. |
 | `rs-task` | skill | Runs a task from context to a verified PR with evidence files and independent QA. |
 | `rs-check-ticket-done` | skill | Read-only verification of a ticket, issue, PR, and running app. |
+| `rs-work-log` | skill + command | Builds an interactive, self-contained work-log report from local AI-tool timestamps and GitHub metadata. |
 | `rs-git-resolve` | command | Merges the PR base branch and resolves conflicts. |
 | `rs-update-kubeconfig` | command | Replaces `~/.kube/config` with a timestamped backup. |
 
@@ -40,6 +41,7 @@ mkdir -p ~/.claude/commands/rs ~/.rs-skills/scripts
 cp -R .claude/skills/rs-* ~/.claude/skills/
 cp .claude/commands/rs/*.md ~/.claude/commands/rs/
 cp scripts/*.py ~/.rs-skills/scripts/
+cp -R scripts/work_log ~/.rs-skills/scripts/
 ```
 
 OpenCode:
@@ -51,6 +53,7 @@ for file in .claude/commands/rs/*.md; do
   cp "$file" "$HOME/.config/opencode/commands/rs-$(basename "$file")"
 done
 cp scripts/*.py ~/.rs-skills/scripts/
+cp -R scripts/work_log ~/.rs-skills/scripts/
 ```
 
 Skills call helper scripts through `$HOME/.rs-skills/scripts`. Set
@@ -69,6 +72,33 @@ user at the start of a message.
   `rs-check-ticket-done`.
 
 The skills do not require Node.js. A host installer may.
+
+## Work log
+
+`/rs-work-log` builds a single offline HTML report from local AI-tool activity
+and GitHub metadata. The cache is the source of truth:
+
+- default cache: `~/.rs/work-log.json` (mode `0600`);
+- default report: `./report.html`;
+- default mode: incremental, rescanning the last 14 days and merging into the
+  full cache;
+- `--full`: rebuild every day from scratch;
+- `--cache PATH`, `--out PATH`, `--open`, `--no-build`, `--build-only`,
+  `--since`, `--overlap-days`, `--no-github`.
+
+```bash
+RS="${RS_SCRIPTS:-$HOME/.rs-skills/scripts}"
+python3 "$RS/work_log/cli.py"
+python3 "$RS/work_log/cli.py" --full --open
+python3 "$RS/work_log/cli.py" --build-only --out /tmp/report.html
+```
+
+It reads only timestamps, token counters, model names, repository names, and
+GitHub PR/commit metadata. It never reads message text, prompts, code, or git
+history. A missing source is skipped with a warning. See
+`.claude/skills/rs-work-log/SKILL.md` for the method and cache schema.
+
+Do not commit `work-log.json` or generated reports.
 
 ## Tracker inputs
 
