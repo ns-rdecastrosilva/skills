@@ -2,3 +2,8 @@ node_modules/
 __pycache__/
 *.pyc
 .DS_Store
+.ecc/
+report.html
+work-log.json
+work-log.json.bak
+work-log.json.corrupt-*

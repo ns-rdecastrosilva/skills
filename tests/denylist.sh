@@ -8,6 +8,7 @@ pattern='netskope|boomskope|nsscloud|stork-|ngweb|webui2|ms-webui|ueba|balkan|at
 
 if grep -rInE "$pattern" \
   --exclude-dir=.git \
+  --exclude-dir=.ecc \
   --exclude-dir=node_modules \
   --exclude=.git \
   --exclude=denylist.sh \
